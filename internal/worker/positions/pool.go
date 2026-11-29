@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"container/heap"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -22,7 +24,12 @@ const (
 	resultDuplicate = "duplicate"
 	resultDropped   = "dropped"
 	resultReplaced  = "replaced" // internal status, never exported as a metric label
+	resultSuccess   = "success"
+	resultError     = "error"
+	resultCancelled = "cancelled"
 )
+
+var errPositionReceived = errors.New("position received")
 
 // Config determines how often to scan and how many requests run concurrently.
 type Config struct {
@@ -346,53 +353,76 @@ func (p *Pool) worker() {
 	}
 }
 
-func (p *Pool) process(job task) {
+// registerRequest atomically installs the coordinate-specific cancellation.
+func (p *Pool) registerRequest(job task, cancel context.CancelFunc) bool {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	entry, exists := p.pending[job.trip.ID]
 	if !exists || entry.version != job.version {
-		p.mu.Unlock()
-		return
+		return false
 	}
+	entry.cancel = cancel
+	return true
+}
+
+func (p *Pool) clearPending(job task) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if current, ok := p.pending[job.trip.ID]; ok && current.version == job.version {
+		delete(p.pending, job.trip.ID)
+	}
+}
+
+func (p *Pool) process(job task) {
+	defer p.clearPending(job)
 
 	options := []trace.SpanStartOption{trace.WithNewRoot()}
 	if job.link.IsValid() {
 		options = append(options, trace.WithLinks(trace.Link{SpanContext: job.link}))
 	}
 	ctx, span := otel.Tracer("trip-service.worker.positions").Start(p.workerCtx, "positions.request", options...)
-	requestCtx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
-	entry.cancel = cancel
-	p.mu.Unlock()
+	defer span.End()
+
+	positionCtx, cancelPosition := context.WithCancelCause(ctx)
+	defer cancelPosition(nil)
+	requestCtx, cancel := context.WithTimeout(positionCtx, p.cfg.RequestTimeout)
+	defer cancel()
+	if !p.registerRequest(job, func() { cancelPosition(errPositionReceived) }) {
+		return
+	}
 
 	p.metrics.workersActive.Add(ctx, 1)
 	defer p.metrics.workersActive.Add(ctx, -1)
 	started := time.Now()
-	err := p.requester.RequestPosition(requestCtx, job.trip)
-	canceled := requestCtx.Err() != nil
-	cancel()
-
-	result := "success"
-	if err != nil {
-		result = "error"
-		if canceled {
-			result = "cancelled"
+	var err error
+	// Recover at the individual task boundary, not in the worker loop: the
+	// same goroutine can process the next task after a gateway panic.
+	defer func() {
+		result := resultSuccess
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("request position panic: %v", recovered)
+			result = resultError
+			p.logger.ErrorContext(ctx, "position request panicked", "trip_id", job.trip.ID.String(),
+				"panic", recovered, "stack", string(debug.Stack()))
+		} else if err != nil {
+			result = resultError
+			if errors.Is(context.Cause(requestCtx), errPositionReceived) &&
+				(errors.Is(err, context.Canceled) || errors.Is(err, errPositionReceived)) &&
+				!errors.Is(err, context.DeadlineExceeded) {
+				result = resultCancelled
+			}
 		}
-	}
-	p.metrics.recordRequest(ctx, result, time.Since(started))
+		p.metrics.recordRequest(ctx, result, time.Since(started))
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			p.logger.ErrorContext(ctx, "request position failed", "trip_id", job.trip.ID.String(), "error", err)
+		} else {
+			p.logger.InfoContext(ctx, "position requested", "trip_id", job.trip.ID.String(), "duration", time.Since(started))
+		}
+	}()
 
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
-		p.logger.ErrorContext(ctx, "request position failed", "trip_id", job.trip.ID.String(), "error", err)
-	} else {
-		p.logger.InfoContext(ctx, "position requested", "trip_id", job.trip.ID.String(), "duration", time.Since(started))
-	}
-	span.End()
-
-	p.mu.Lock()
-	if current, ok := p.pending[job.trip.ID]; ok && current.version == job.version {
-		delete(p.pending, job.trip.ID)
-	}
-	p.mu.Unlock()
+	err = p.requester.RequestPosition(requestCtx, job.trip)
 }
 
 // Stop first stops the producer, then drains the queue. A deadline cancels

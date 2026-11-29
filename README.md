@@ -417,6 +417,11 @@ OpenTelemetry экспортирует метрики `tripgo.positions.saved`,
 `tripgo.position_requests.workers.active`, `tripgo.position_requests{result}`
 и `tripgo.position_requests.duration`. Вызов Push Service имеет отдельный
 спан; спан воркера связан с породившим его сканированием через span link.
+Таймаут Push Service и паника при обработке задачи учитываются как `error`;
+`cancelled` относится только к отмене после поступления координаты.
+Переполнение очереди учитывается как `dropped` только в `tripgo.stale_checks`.
+Паника отдельной задачи перехватывается через `recover`: логируется стек,
+запись удаляется из `pending`, воркер продолжает обработку.
 
 Для локальной проверки:
 

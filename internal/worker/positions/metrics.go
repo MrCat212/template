@@ -57,9 +57,6 @@ func newPoolMetricsWithMeter(meter metric.Meter) (*poolMetrics, error) {
 
 func (m *poolMetrics) recordEnqueue(ctx context.Context, result string) {
 	m.staleChecks.Add(ctx, 1, metric.WithAttributes(attribute.String("result", result)))
-	if result == resultDropped {
-		m.requests.Add(ctx, 1, metric.WithAttributes(attribute.String("result", resultDropped)))
-	}
 }
 
 func (m *poolMetrics) recordRequest(ctx context.Context, result string, elapsed time.Duration) {
@@ -71,7 +68,7 @@ func (m *poolMetrics) recordRequest(ctx context.Context, result string, elapsed 
 // recordQueuedCancelled counts a position that arrived before its queued job started.
 // No Push Service request was made, so no request-duration observation is recorded.
 func (m *poolMetrics) recordQueuedCancelled(ctx context.Context) {
-	m.requests.Add(ctx, 1, metric.WithAttributes(attribute.String("result", "cancelled")))
+	m.requests.Add(ctx, 1, metric.WithAttributes(attribute.String("result", resultCancelled)))
 }
 
 // recordRowsRead observes how many database rows the scanner fetched on a tick.

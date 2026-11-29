@@ -2,10 +2,12 @@ package trip
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	domain "github.com/MrCat212/template/internal/domain/trip"
 	"github.com/MrCat212/template/internal/infra/postgres"
@@ -38,6 +40,12 @@ func (r *Repository) SavePosition(
 		position.RecordedAt,
 	).Scan(&position.ID)
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) &&
+			pgErr.Code == "23503" &&
+			pgErr.ConstraintName == "trip_positions_trip_id_fkey" {
+			return domain.Position{}, domain.ErrTripNotFound
+		}
 		return domain.Position{}, fmt.Errorf("save position: %w", err)
 	}
 
