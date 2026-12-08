@@ -8,7 +8,16 @@ import (
 )
 
 type Config struct {
+	TripCommandsTopic     string
+	TripCommandsDLQTopic  string
+	ConsumerGroup         string
+	ConsumerBatchSize     int
+	ConsumerLagInterval   time.Duration
+	BrokerBrokers         []string
+	TripEventsTopic       string
+	BrokerRequestTimeout  time.Duration
 	HTTPAddr              string
+	GRPCAddr              string
 	LogLevel              string
 	ShutdownTimeout       time.Duration
 	HTTPReadTimeout       time.Duration
@@ -29,6 +38,8 @@ type Config struct {
 	PositionQueueSize     int
 	PositionScanBatchSize int
 	PushHTTPURL           string
+	PushGRPCAddr          string
+	PushTransport         string
 	PushRequestTimeout    time.Duration
 }
 
@@ -36,6 +47,7 @@ func Load() (Config, error) {
 	var cfg Config
 
 	cfg.HTTPAddr = os.Getenv("HTTP_ADDR")
+	cfg.GRPCAddr = getEnv("GRPC_ADDR", ":9091")
 	cfg.LogLevel = os.Getenv("LOG_LEVEL")
 	cfg.DatabaseURL = os.Getenv("DATABASE_URL")
 
@@ -128,11 +140,25 @@ func Load() (Config, error) {
 	if err != nil || cfg.PushRequestTimeout <= 0 {
 		return Config{}, fmt.Errorf("PUSH_REQUEST_TIMEOUT must be a positive duration")
 	}
+	cfg.PushTransport = getEnv("PUSH_TRANSPORT", "grpc")
 	cfg.PushHTTPURL = os.Getenv("PUSH_HTTP_URL")
-	if cfg.PushHTTPURL == "" {
-		return Config{}, fmt.Errorf("PUSH_HTTP_URL is required")
+	cfg.PushGRPCAddr = os.Getenv("PUSH_GRPC_ADDR")
+	switch cfg.PushTransport {
+	case "http":
+		if cfg.PushHTTPURL == "" {
+			return Config{}, fmt.Errorf("PUSH_HTTP_URL is required")
+		}
+	case "grpc":
+		if cfg.PushGRPCAddr == "" {
+			return Config{}, fmt.Errorf("PUSH_GRPC_ADDR is required")
+		}
+	default:
+		return Config{}, fmt.Errorf("PUSH_TRANSPORT must be grpc or http")
 	}
 
+	if err := cfg.loadBroker(); err != nil {
+		return Config{}, err
+	}
 	return cfg, nil
 }
 

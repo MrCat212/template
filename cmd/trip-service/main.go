@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
+
+	"google.golang.org/grpc"
 
 	"github.com/MrCat212/template/internal/config"
 	"github.com/MrCat212/template/internal/container"
@@ -30,6 +33,12 @@ func run() error {
 		return fmt.Errorf("load config: %w", err)
 	}
 
+	listener, err := net.Listen("tcp", cfg.GRPCAddr)
+	if err != nil {
+		return fmt.Errorf("listen gRPC: %w", err)
+	}
+	defer listener.Close()
+
 	app, err := container.New(context.Background(), cfg)
 	if err != nil {
 		return fmt.Errorf("start application: %w", err)
@@ -38,22 +47,7 @@ func run() error {
 	stopCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	serverErr := make(chan error, 1)
-	go func() {
-		serverErr <- app.Server.ListenAndServe()
-	}()
-
-	app.Logger.InfoContext(stopCtx, "server started", "addr", cfg.HTTPAddr)
-
-	var listenErr error
-	select {
-	case <-stopCtx.Done():
-		app.Logger.Info("server stopping")
-	case err := <-serverErr:
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			listenErr = fmt.Errorf("HTTP server: %w", err)
-		}
-	}
+	listenErr := serve(stopCtx, app, listener)
 
 	watchdog := time.AfterFunc(cfg.ShutdownTimeout, func() {
 		app.Logger.Error("shutdown timeout exceeded; forcing process exit")
@@ -64,13 +58,7 @@ func run() error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
 
-	var shutdownErr error
-	if err := app.Server.Shutdown(shutdownCtx); err != nil {
-		app.Logger.ErrorContext(shutdownCtx, "HTTP shutdown failed", "error", err)
-		_ = app.Server.Close()
-		shutdownErr = fmt.Errorf("HTTP shutdown: %w", err)
-	}
-
+	shutdownErr := shutdownServers(shutdownCtx, app)
 	closeErr := app.Close(shutdownCtx)
 	if closeErr != nil {
 		app.Logger.ErrorContext(shutdownCtx, "resource shutdown failed", "error", closeErr)
@@ -78,4 +66,61 @@ func run() error {
 	app.Logger.Info("server stopped")
 
 	return errors.Join(listenErr, shutdownErr, closeErr)
+}
+
+func serve(ctx context.Context, app *container.App, listener net.Listener) error {
+	serverErr := make(chan error, 2)
+	go func() {
+		err := app.Server.ListenAndServe()
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		if err != nil {
+			err = fmt.Errorf("HTTP server: %w", err)
+		}
+		serverErr <- err
+	}()
+	go func() {
+		err := app.GRPCServer.Serve(listener)
+		if errors.Is(err, grpc.ErrServerStopped) {
+			err = nil
+		}
+		if err != nil {
+			err = fmt.Errorf("gRPC server: %w", err)
+		}
+		serverErr <- err
+	}()
+	app.Logger.InfoContext(ctx, "servers started", "http_addr", app.Server.Addr, "grpc_addr", listener.Addr().String())
+	select {
+	case <-ctx.Done():
+		app.Logger.Info("servers stopping")
+		return nil
+	case err := <-serverErr:
+		return err
+	}
+}
+
+func shutdownServers(ctx context.Context, app *container.App) error {
+	app.CloseSubscriptions()
+	grpcDone := make(chan struct{})
+	go func() {
+		app.GRPCServer.GracefulStop()
+		close(grpcDone)
+	}()
+
+	httpErr := app.Server.Shutdown(ctx)
+	if httpErr != nil {
+		app.Logger.ErrorContext(ctx, "HTTP shutdown failed", "error", httpErr)
+		_ = app.Server.Close()
+	}
+
+	select {
+	case <-grpcDone:
+		return httpErr
+	case <-ctx.Done():
+		app.Logger.ErrorContext(ctx, "gRPC shutdown deadline exceeded", "error", ctx.Err())
+		app.GRPCServer.Stop()
+		<-grpcDone
+		return errors.Join(httpErr, ctx.Err())
+	}
 }

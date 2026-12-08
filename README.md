@@ -447,3 +447,248 @@ make test-integration
 Оба дополнительных задания выполнены: выборка батчами через keyset
 пагинацию и приоритетная очередь на `container/heap`. Сознательное упрощение:
 время последнего пуша отдельно в БД не записывается (повтор на следующем тике).
+
+---
+
+## Лабораторная работа 4. gRPC и события
+
+HTTP API сохраняется. К сервису добавлены gRPC, обмен JSON-сообщениями через
+Kafka (Redpanda), идемпотентное создание поездок по командам и DLQ.
+
+### gRPC API
+
+Сервис `tripgo.trip.v1.TripService` описан в
+`contracts/proto/trip/v1/trip_service.proto`. Временные метки представлены
+`google.protobuf.Timestamp`, статус — enum, цена — `int64`.
+
+| Метод | Назначение |
+|---|---|
+| `CreateTrip` | Создать поездку |
+| `GetTrip` | Получить поездку по ID |
+| `FinishTrip` | Завершить поездку |
+| `AddPosition` | Сохранить координату |
+| `ListPositions` | Получить координаты поездки |
+| `WatchTripPositions` | Получать новые координаты через server-streaming (звёздочка) |
+
+HTTP и gRPC используют общие usecase. Преобразование protobuf-типов выполняется
+в `internal/grpc/trip/convert`, доменные ошибки преобразуются централизованно
+в `internal/grpc/domainerror`.
+
+| Доменная ошибка | gRPC | HTTP |
+|---|---|---|
+| Ошибка валидации | `INVALID_ARGUMENT` | 400 |
+| `ErrTripNotFound` | `NOT_FOUND` | 404 |
+| `ErrTripCompleted` | `FAILED_PRECONDITION` | 409 |
+| `ErrDriverBusy` | `ALREADY_EXISTS` | 409 |
+| Прочие ошибки | `INTERNAL` | 500 |
+
+Для unary и streaming RPC подключены interceptor'ы восстановления после
+паники, логирования, трассировки и метрик. Включены gRPC health check и
+reflection. HTTP и gRPC запускаются параллельно; при общем shutdown
+закрываются подписки, gRPC-сервер останавливается через `GracefulStop`,
+при исчерпании общего таймаута применяется принудительный `Stop`.
+
+### Push Service
+
+По умолчанию используется `PUSH_TRANSPORT=grpc`. HTTP-реализация из ЛР3
+сохранена и может быть выбрана через `PUSH_TRANSPORT=http`.
+Гейтвей создаётся в `internal/container` один раз при запуске. gRPC-соединение
+переиспользуется, таймаут `PUSH_REQUEST_TIMEOUT` применяется через
+`context.WithTimeout` на каждый вызов. Коды `UNAVAILABLE`, `DEADLINE_EXCEEDED`
+и `RESOURCE_EXHAUSTED` сохраняются в ошибке и различаются в метрике
+`rpc.client.duration` по `rpc.grpc.status_code`.
+Интерфейс гейтвея и логика worker pool при смене транспорта не меняются.
+Изменения usecase в ЛР4 относятся к публикации событий, обработке команд,
+общей валидации и подпискам, а не к смене транспорта Push Service.
+
+### Kafka: топики и формат сообщений
+
+Используется клиент `franz-go`. Рабочие топики создаёт окружение `tripgoctl`.
+
+| Топик | Сообщение | Ключ |
+|---|---|---|
+| `trip.events.v1` | `TripCompletedEvent` | `trip_id` |
+| `trip.commands.v1` | `CreateTripCommand` | `driver_id` |
+| `trip.commands.v1.dlq` | Исходное необработанное сообщение | Исходный ключ |
+
+Формат сообщений — JSON. Для `TripCompletedEvent` UUID `event_id` создаётся
+один раз; заголовки `event_type=trip.completed`, `event_id` и
+`content-type=application/json` передаются вместе с сообщением.
+Ключ `trip_id` объединяет события одной поездки, а `driver_id` направляет
+команды одного водителя в одну партицию для последовательной обработки.
+
+#### Producer и возможная потеря события
+
+После успешного коммита транзакции завершения поездки usecase вызывает
+`PublishCompleted`. При ошибке отправки поездка остаётся завершённой,
+HTTP-клиент получает успешный ответ, ошибка логируется на уровне `Error`
+и учитывается в `tripgo.events.published{result="error"}`.
+
+Событие может потеряться между коммитом PostgreSQL и отправкой в Kafka,
+например, при падении процесса или недоступности брокера. Запись поездки
+и публикация не атомарны, transactional outbox в ЛР4 не реализован.
+
+#### Consumer, идемпотентность и DLQ
+
+Consumer группы `trip-service` читает команды с отключённым автокоммитом.
+Полученная порция сообщений группируется по партициям: разные партиции
+обрабатываются параллельно, внутри каждой сохраняется порядок. Размер порции
+ограничен `CONSUMER_BATCH_SIZE`.
+
+```text
+Получить сообщение -> декодировать и проверить команду
+    | валидная
+    v
+TxManager: Claim(command_id) -> создание поездки -> история статуса -> COMMIT
+    | успех или дубликат                         | ошибка обработки/валидации
+    v                                            v
+Ручной коммит offset                       Отправка исходного сообщения в DLQ
+                                                 | успешно -> коммит offset
+                                                 | ошибка -> offset не коммитится
+```
+
+Миграция `00005_add_processed_commands.sql` добавляет таблицу inbox
+`processed_commands`. Вставка `command_id`, создание поездки и запись истории
+выполняются в одной транзакции. При повторном `command_id` новая поездка не
+создаётся, обработка считается успешной с результатом `duplicate`. Если ID
+команды новый, но водитель занят, это конфликт, а не дубликат.
+
+Гарантия доставки — at-least-once: сбой после коммита БД, но до коммита
+оффсета может привести к повторной доставке. Коммит до обработки мог бы
+привести к потере команды. Поэтому оффсет коммитится только после обработки
+или успешной отправки в DLQ. При ошибке DLQ консьюмер не продвигает оффсет за
+необработанное сообщение и возобновляет сессию. При shutdown прекращается
+получение новых сообщений, текущая обработка и коммит завершаются в пределах
+общего таймаута. После сбоя брокера consumer восстанавливает сессию.
+
+При отправке в DLQ сохраняются исходные ключ, тело и заголовки, добавляются:
+
+| Заголовок | Назначение |
+|---|---|
+| `dlq.reason` | Категория ошибки (`invalid_command`, `driver_busy`, `processing_error`) |
+| `dlq.error` | Текст ошибки |
+| `dlq.original_topic` | Исходный топик |
+| `dlq.original_partition` | Исходная партиция |
+| `dlq.original_offset` | Исходный оффсет |
+| `dlq.occurred_at` | Время отправки в DLQ (UTC) |
+
+Повторных попыток бизнес-обработки перед отправкой в DLQ нет. Даже временная
+ошибка БД может привести к отправке валидной команды в DLQ. Такие сообщения
+можно разобрать и при необходимости повторно отправить после устранения причины.
+
+### Наблюдаемость
+
+| Метрика | Назначение |
+|---|---|
+| `rpc.server.duration` | Длительность gRPC-вызовов по методу и коду ответа |
+| `rpc.client.duration` | Длительность исходящих gRPC-вызовов Push Service |
+| `messaging.publish.duration` | Длительность публикации в Kafka по топику |
+| `tripgo.events.published` | События по `event_type` и результату `ok` / `error` |
+| `tripgo.commands.consumed` | Команды по результату `ok` / `duplicate` / `dlq` |
+| `tripgo.consumer.lag` | Суммарный лаг группы по партициям топика команд |
+
+### Дополнительные задания
+
+#### Сквозная трассировка
+
+OpenTelemetry использует W3C TraceContext: входящий gRPC-контекст извлекается
+из metadata, исходящий Push gRPC-клиент передаёт контекст через metadata.
+При публикации события producer создаёт спан `publish` с атрибутом
+`messaging.destination.name` и передаёт контекст в заголовках Kafka.
+Consumer извлекает его и продолжает трейс в спане `trip.commands consume`.
+SQL-операции становятся дочерними спанами.
+
+`TestTraceContextPropagation` проверяет передачу контекста в gRPC.
+Интеграционный `TestKafkaCommandIntegration` публикует команду с контекстом
+трассировки в отдельный тестовый топик, запускает реальный consumer и проверяет
+создание поездки в PostgreSQL. Тест использует отдельную группу и очищает
+созданные тестовые ресурсы. Он выводит `JAEGER_TRACE_ID` для просмотра цепочки
+`trip.commands publish -> trip.commands consume -> BEGIN/INSERT/COMMIT`.
+
+#### Server-streaming WatchTripPositions
+
+`internal/usecase/trip/positions/watch` содержит hub подписок по `trip_id`.
+У каждой подписки свой буфер на 32 координаты. После успешного коммита новой
+координаты usecase передаёт её всем подписчикам поездки без блокирующей записи
+в их буферы. При переполнении медленная подписка отменяется с
+`RESOURCE_EXHAUSTED`, остальные продолжают получать координаты.
+
+При завершении поездки поток закрывается успешно, при отмене запроса клиентом
+подписка удаляется, при shutdown поток завершается с `UNAVAILABLE`.
+Подписка на уже завершённую поездку возвращает `FAILED_PRECONDITION`.
+История координат доступна через `ListPositions`; поток передаёт новые точки,
+не заменяя запрос истории и не гарантируя доставку после отключения клиента.
+Тесты проверяют нескольких подписчиков, завершение поездки, отмену, shutdown,
+медленного клиента и отсутствие утечек горутин (`goleak`).
+
+### Конфигурация ЛР4
+
+| Переменная | Значение по умолчанию / источник |
+|---|---|
+| `GRPC_ADDR` | `:9091` |
+| `PUSH_TRANSPORT` | `grpc` |
+| `PUSH_GRPC_ADDR` | из `.env` от `tripgoctl` |
+| `PUSH_REQUEST_TIMEOUT` | `1s` |
+| `BROKER_BROKERS` | из `.env` от `tripgoctl` |
+| `BROKER_REQUEST_TIMEOUT` | `3s` |
+| `TRIP_EVENTS_TOPIC` | `trip.events.v1` |
+| `TRIP_COMMANDS_TOPIC` | `trip.commands.v1` |
+| `TRIP_COMMANDS_DLQ_TOPIC` | `trip.commands.v1.dlq` |
+| `CONSUMER_GROUP` | `trip-service` |
+| `CONSUMER_BATCH_SIZE` | `3` (максимум 32) |
+| `CONSUMER_LAG_INTERVAL` | `5s` |
+
+### Запуск и проверка ЛР4
+
+Для генерации protobuf требуется установленный `protoc`. Плагины
+`protoc-gen-go` и `protoc-gen-go-grpc` зафиксированы в Go-модуле; Makefile
+собирает их во временную директорию. `make generate` обновляет protobuf,
+OpenAPI и моки. Сгенерированный код входит в репозиторий.
+
+```bash
+tripgoctl environment start
+tripgoctl connect
+make migrate
+make generate
+make lint
+make test
+make test-integration
+go build ./...
+make run
+```
+
+В другом терминале можно проверить reflection и health check:
+
+```bash
+grpcurl -plaintext localhost:9091 list
+grpcurl -plaintext -d '{"service":"tripgo.trip.v1.TripService"}' \
+  localhost:9091 grpc.health.v1.Health/Check
+```
+
+Для ручной проверки в Redpanda Console отправляется валидная команда в
+`trip.commands.v1`, затем её повтор с тем же `command_id` и битое JSON-сообщение.
+Первая команда создаёт поездку, повтор не создаёт вторую, битая команда
+попадает в DLQ. Лаг проверяется командой:
+
+```bash
+set -a
+source .env
+set +a
+rpk group describe trip-service --brokers "$BROKER_BROKERS"
+```
+
+Проверка дополнительных заданий (с поднятым окружением и миграциями):
+
+```bash
+set -a
+source .env
+set +a
+go test -tags=integration -race -count=1 -v \
+  ./internal/infra/kafka/ -run '^TestKafkaCommandIntegration$'
+go test -race -count=1 -v \
+  ./internal/grpc/trip/watchpositions/ \
+  ./internal/usecase/trip/positions/watch/
+```
+
+Скриншоты DLQ из Redpanda Console, сквозной трассировки из Jaeger и тестов
+WatchTripPositions прикладываются в описание PR `homework/04` -> `main`.
