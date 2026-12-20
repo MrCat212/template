@@ -9,10 +9,20 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/grpc"
 
 	"github.com/MrCat212/template/internal/config"
+	"github.com/MrCat212/template/internal/consumer/tripcommands"
+	domain "github.com/MrCat212/template/internal/domain/trip"
 	"github.com/MrCat212/template/internal/gateway/push"
 	api "github.com/MrCat212/template/internal/generated"
+	grpcserver "github.com/MrCat212/template/internal/grpc"
+	grpcaddposition "github.com/MrCat212/template/internal/grpc/trip/addposition"
+	grpccreate "github.com/MrCat212/template/internal/grpc/trip/create"
+	grpcfinish "github.com/MrCat212/template/internal/grpc/trip/finish"
+	grpcget "github.com/MrCat212/template/internal/grpc/trip/get"
+	grpclistpositions "github.com/MrCat212/template/internal/grpc/trip/listpositions"
+	"github.com/MrCat212/template/internal/grpc/trip/watchpositions"
 	httpserver "github.com/MrCat212/template/internal/http"
 	"github.com/MrCat212/template/internal/http/domainerror"
 	"github.com/MrCat212/template/internal/http/middleware"
@@ -21,6 +31,7 @@ import (
 	gethandler "github.com/MrCat212/template/internal/http/trip/get"
 	positioncreatehandler "github.com/MrCat212/template/internal/http/trip/positions/create"
 	positionlisthandler "github.com/MrCat212/template/internal/http/trip/positions/list"
+	"github.com/MrCat212/template/internal/infra/kafka"
 	"github.com/MrCat212/template/internal/infra/postgres"
 	"github.com/MrCat212/template/internal/infra/telemetry"
 	triprepo "github.com/MrCat212/template/internal/repository/trip"
@@ -29,16 +40,28 @@ import (
 	getuc "github.com/MrCat212/template/internal/usecase/trip/get"
 	positioncreateuc "github.com/MrCat212/template/internal/usecase/trip/positions/create"
 	positionlistuc "github.com/MrCat212/template/internal/usecase/trip/positions/list"
+	"github.com/MrCat212/template/internal/usecase/trip/positions/watch"
 	workerpositions "github.com/MrCat212/template/internal/worker/positions"
 )
 
+type pushGateway interface {
+	RequestPosition(context.Context, domain.StaleTrip) error
+	Close()
+}
+
+const positionStreamBuffer = 32
+
 type App struct {
+	subscriptions   *watch.Hub
+	consumer        *kafka.Consumer
+	producer        *kafka.Producer
 	Server          *http.Server
+	GRPCServer      *grpc.Server
 	Logger          *slog.Logger
 	pool            *pgxpool.Pool
 	telemetry       *telemetry.Telemetry
 	positionWorkers *workerpositions.Pool
-	pushClient      *push.Client
+	pushClient      pushGateway
 }
 
 func New(ctx context.Context, cfg config.Config) (*App, error) {
@@ -56,7 +79,7 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 	repo := triprepo.NewRepository(pool, cfg.DatabaseQueryTimeout)
 	tx := postgres.NewTxManager(pool, cfg.DatabaseQueryTimeout)
 
-	pushClient, err := push.New(cfg.PushHTTPURL, cfg.PushRequestTimeout)
+	pushClient, err := newPushGateway(cfg)
 	if err != nil {
 		pool.Close()
 		_ = signals.Shutdown(ctx)
@@ -75,7 +98,7 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 			ScanBatchSize:  cfg.PositionScanBatchSize,
 			RequestTimeout: cfg.PushRequestTimeout,
 		},
-		nil, // real time.Ticker; tests can inject a manual ticker
+		nil,
 	)
 	if err != nil {
 		pushClient.Close()
@@ -84,11 +107,38 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 		return nil, fmt.Errorf("initialize position workers: %w", err)
 	}
 
-	create := createhandler.New(createuc.New(repo, tx), signals)
-	get := gethandler.New(getuc.New(repo))
-	finish := finishhandler.New(finishuc.New(repo, tx), signals)
-	positionCreate := positioncreatehandler.New(positioncreateuc.New(repo, tx, positionWorkers).WithMetrics(signals))
-	positionList := positionlisthandler.New(positionlistuc.New(repo))
+	createUsecase := createuc.New(repo, tx).WithInbox(repo)
+	getUsecase := getuc.New(repo)
+	producer, err := kafka.NewProducer(cfg.BrokerBrokers, cfg.TripEventsTopic, cfg.BrokerRequestTimeout, signals.Logger)
+	if err != nil {
+		pushClient.Close()
+		pool.Close()
+		_ = signals.Shutdown(ctx)
+		return nil, fmt.Errorf("initialize Kafka producer: %w", err)
+	}
+	subscriptions := watch.New(positionStreamBuffer)
+	finishUsecase := finishuc.New(repo, tx).WithPublisher(producer).WithSubscriptions(subscriptions)
+	positionCreateUsecase := positioncreateuc.New(repo, tx, positionWorkers).WithMetrics(signals).WithPublisher(subscriptions)
+	positionListUsecase := positionlistuc.New(repo)
+
+	create := createhandler.New(createUsecase, signals)
+	get := gethandler.New(getUsecase)
+	finish := finishhandler.New(finishUsecase, signals)
+	positionCreate := positioncreatehandler.New(positionCreateUsecase)
+	positionList := positionlisthandler.New(positionListUsecase)
+
+	grpcService := grpcserver.New(
+		grpccreate.New(createUsecase), grpcget.New(getUsecase), grpcfinish.New(finishUsecase),
+		grpcaddposition.New(positionCreateUsecase), grpclistpositions.New(positionListUsecase), signals,
+	).WithWatch(watchpositions.New(getUsecase, subscriptions))
+	grpcServer, err := grpcserver.NewServer(grpcService, signals.Logger)
+	if err != nil {
+		producer.Close()
+		pushClient.Close()
+		pool.Close()
+		_ = signals.Shutdown(ctx)
+		return nil, fmt.Errorf("initialize gRPC server: %w", err)
+	}
 
 	apiServer := httpserver.New(create, get, finish, positionCreate, positionList, pool, cfg.DatabaseQueryTimeout)
 	router := chi.NewRouter()
@@ -102,10 +152,34 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 		ErrorHandlerFunc: domainerror.HandleAPIError,
 	})
 
+	commandHandler, err := tripcommands.New(createUsecase, producer, signals, signals.Logger, cfg.TripCommandsDLQTopic)
+	if err != nil {
+		producer.Close()
+		pushClient.Close()
+		pool.Close()
+		_ = signals.Shutdown(ctx)
+		return nil, fmt.Errorf("initialize command handler: %w", err)
+	}
+	consumer, err := kafka.NewConsumer(kafka.ConsumerConfig{
+		Brokers: cfg.BrokerBrokers, Topic: cfg.TripCommandsTopic,
+		Group: cfg.ConsumerGroup, Timeout: cfg.BrokerRequestTimeout, BatchSize: cfg.ConsumerBatchSize, LagInterval: cfg.ConsumerLagInterval,
+	}, commandHandler, signals.Logger)
+	if err != nil {
+		producer.Close()
+		pushClient.Close()
+		pool.Close()
+		_ = signals.Shutdown(ctx)
+		return nil, fmt.Errorf("initialize Kafka consumer: %w", err)
+	}
+	consumer.Start(ctx)
 	positionWorkers.Start()
 
 	return &App{
+		subscriptions:   subscriptions,
+		consumer:        consumer,
+		producer:        producer,
 		Logger:          signals.Logger,
+		GRPCServer:      grpcServer,
 		pool:            pool,
 		telemetry:       signals,
 		positionWorkers: positionWorkers,
@@ -121,11 +195,23 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 	}, nil
 }
 
+func (a *App) CloseSubscriptions() {
+	a.subscriptions.Close()
+}
+
 func (a *App) Close(ctx context.Context) error {
-	// HTTP Server.Shutdown is called first by main.run().
-	// Then stop the scanner and drain/cancel the worker queue.
+	a.CloseSubscriptions()
+	consumerErr := a.consumer.Close(ctx)
 	stopErr := a.positionWorkers.Stop(ctx)
 	a.pushClient.Close()
+	a.producer.Close()
 	a.pool.Close()
-	return errors.Join(stopErr, a.telemetry.Shutdown(ctx))
+	return errors.Join(consumerErr, stopErr, a.telemetry.Shutdown(ctx))
+}
+
+func newPushGateway(cfg config.Config) (pushGateway, error) {
+	if cfg.PushTransport == "http" {
+		return push.New(cfg.PushHTTPURL, cfg.PushRequestTimeout)
+	}
+	return push.NewGRPC(cfg.PushGRPCAddr, cfg.PushRequestTimeout)
 }

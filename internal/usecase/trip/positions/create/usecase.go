@@ -17,7 +17,12 @@ type Input struct {
 	RecordedAt time.Time
 }
 
+type positionPublisher interface {
+	Publish(trip.Position)
+}
+
 type Usecase struct {
+	publisher  positionPublisher
 	repository positionRepository
 	txManager  txManager
 	canceler   positionCanceler
@@ -36,6 +41,11 @@ func New(repository positionRepository, txManager txManager, cancelers ...positi
 // WithMetrics enables counting coordinates only after they are committed.
 func (u *Usecase) WithMetrics(recorder positionMetrics) *Usecase {
 	u.metrics = recorder
+	return u
+}
+
+func (u *Usecase) WithPublisher(publisher positionPublisher) *Usecase {
+	u.publisher = publisher
 	return u
 }
 
@@ -83,5 +93,8 @@ func (u *Usecase) Execute(ctx context.Context, input Input) (trip.Position, erro
 		u.metrics.PositionSaved(ctx)
 	}
 
+	if u.publisher != nil {
+		u.publisher.Publish(saved)
+	}
 	return saved, nil
 }

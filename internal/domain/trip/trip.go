@@ -26,8 +26,9 @@ type Trip struct {
 	Price  int64
 	Status Status
 
-	StartedAt  time.Time
-	FinishedAt *time.Time
+	StartedAt      time.Time
+	FinishedAt     *time.Time
+	LastPositionAt *time.Time
 }
 
 func (t *Trip) Finish(at time.Time) error {

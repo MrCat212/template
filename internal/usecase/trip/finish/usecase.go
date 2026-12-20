@@ -9,9 +9,21 @@ import (
 	"github.com/MrCat212/template/internal/domain/trip"
 )
 
+//go:generate go tool mockgen -source=usecase.go -destination=publisher_mock_test.go -package=finish_test
+
+type completedPublisher interface {
+	PublishCompleted(context.Context, trip.Trip)
+}
+
+type subscriptionCloser interface {
+	Complete(uuid.UUID)
+}
+
 type Usecase struct {
-	repository tripRepository
-	txManager  txManager
+	subscriptions subscriptionCloser
+	publisher     completedPublisher
+	repository    tripRepository
+	txManager     txManager
 }
 
 func New(repository tripRepository, txManager txManager) *Usecase {
@@ -19,6 +31,16 @@ func New(repository tripRepository, txManager txManager) *Usecase {
 		repository: repository,
 		txManager:  txManager,
 	}
+}
+
+func (u *Usecase) WithPublisher(publisher completedPublisher) *Usecase {
+	u.publisher = publisher
+	return u
+}
+
+func (u *Usecase) WithSubscriptions(subscriptions subscriptionCloser) *Usecase {
+	u.subscriptions = subscriptions
+	return u
 }
 
 func (u *Usecase) Execute(ctx context.Context, id uuid.UUID) (trip.Trip, error) {
@@ -63,5 +85,11 @@ func (u *Usecase) Execute(ctx context.Context, id uuid.UUID) (trip.Trip, error) 
 		return trip.Trip{}, err
 	}
 
+	if u.subscriptions != nil {
+		u.subscriptions.Complete(result.ID)
+	}
+	if u.publisher != nil {
+		u.publisher.PublishCompleted(ctx, result)
+	}
 	return result, nil
 }

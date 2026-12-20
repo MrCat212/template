@@ -6,8 +6,6 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/google/uuid"
-
 	domain "github.com/MrCat212/template/internal/domain/trip"
 	api "github.com/MrCat212/template/internal/generated"
 	"github.com/MrCat212/template/internal/http/domainerror"
@@ -32,12 +30,12 @@ func New(uc usecase, events ...eventRecorder) *Handler {
 func (h *Handler) Handle(w http.ResponseWriter, r *http.Request, _ api.CreateTripParams) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, (1<<20)+1))
 	if err != nil || len(body) > 1<<20 {
-		invalid(w, r, "body", "invalid or too large")
+		invalid(w, r, "invalid or too large")
 		return
 	}
 
 	if !hasRequiredFields(body) {
-		invalid(w, r, "body", "missing required fields")
+		invalid(w, r, "missing required fields")
 		return
 	}
 
@@ -45,45 +43,29 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request, _ api.CreateTri
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&data); err != nil {
-		invalid(w, r, "body", "invalid JSON")
+		invalid(w, r, "invalid JSON")
 		return
 	}
 
 	var extra any
 	if err := decoder.Decode(&extra); err != io.EOF {
-		invalid(w, r, "body", "expected one JSON object")
+		invalid(w, r, "expected one JSON object")
 		return
 	}
 
-	if data.UserId == uuid.Nil {
-		invalid(w, r, "user_id", "must not be empty")
-		return
-	}
-	if data.DriverId == uuid.Nil {
-		invalid(w, r, "driver_id", "must not be empty")
-		return
-	}
-	if data.Price < 0 {
-		invalid(w, r, "price", "must be nonnegative")
-		return
-	}
-	if data.StartPoint.Latitude < -90 || data.StartPoint.Latitude > 90 ||
-		data.StartPoint.Longitude < -180 || data.StartPoint.Longitude > 180 {
-		invalid(w, r, "start_point", "invalid coordinates")
-		return
-	}
-	if data.EndPoint.Latitude < -90 || data.EndPoint.Latitude > 90 ||
-		data.EndPoint.Longitude < -180 || data.EndPoint.Longitude > 180 {
-		invalid(w, r, "end_point", "invalid coordinates")
-		return
-	}
-
-	created, err := h.usecase.Execute(r.Context(), usecasecreate.Input{
+	input := usecasecreate.Input{
 		UserID: data.UserId, DriverID: data.DriverId,
 		StartLatitude: data.StartPoint.Latitude, StartLongitude: data.StartPoint.Longitude,
 		EndLatitude: data.EndPoint.Latitude, EndLongitude: data.EndPoint.Longitude,
 		Price: data.Price,
-	})
+	}
+
+	if err := input.Validate(); err != nil {
+		domainerror.Write(w, r, err)
+		return
+	}
+
+	created, err := h.usecase.Execute(r.Context(), input)
 	if err != nil {
 		domainerror.Write(w, r, err)
 		return
@@ -97,8 +79,8 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request, _ api.CreateTri
 	response.JSON(w, http.StatusCreated, convert.ToAPITrip(created))
 }
 
-func invalid(w http.ResponseWriter, r *http.Request, field, reason string) {
-	domainerror.Write(w, r, &domain.ValidationError{Field: field, Reason: reason})
+func invalid(w http.ResponseWriter, r *http.Request, reason string) {
+	domainerror.Write(w, r, &domain.ValidationError{Field: "body", Reason: reason})
 }
 
 func hasRequiredFields(body []byte) bool {

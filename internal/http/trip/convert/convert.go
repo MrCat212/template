@@ -11,6 +11,6 @@ func ToAPITrip(t domain.Trip) api.Trip {
 		StartPoint: api.Coordinates{Latitude: t.StartLatitude, Longitude: t.StartLongitude},
 		EndPoint:   api.Coordinates{Latitude: t.EndLatitude, Longitude: t.EndLongitude},
 		Price:      t.Price, Status: api.TripStatus(t.Status),
-		StartedAt: t.StartedAt, FinishedAt: t.FinishedAt,
+		StartedAt: t.StartedAt, FinishedAt: t.FinishedAt, LastPositionAt: t.LastPositionAt,
 	}
 }

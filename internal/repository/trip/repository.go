@@ -102,6 +102,7 @@ func (r *Repository) GetByID(ctx context.Context, id uuid.UUID) (domain.Trip, er
 			"status",
 			"started_at",
 			"finished_at",
+			"last_position_at",
 		).
 		From("trips").
 		Where(sq.Eq{"id": id}).
@@ -131,6 +132,7 @@ func (r *Repository) GetByID(ctx context.Context, id uuid.UUID) (domain.Trip, er
 		&trip.Status,
 		&trip.StartedAt,
 		&trip.FinishedAt,
+		&trip.LastPositionAt,
 	)
 
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -170,7 +172,8 @@ func (r *Repository) Finish(
 				price,
 				status,
 				started_at,
-				finished_at
+				finished_at,
+				last_position_at
 		`).
 		PlaceholderFormat(sq.Dollar).
 		ToSql()
@@ -198,6 +201,7 @@ func (r *Repository) Finish(
 		&trip.Status,
 		&trip.StartedAt,
 		&trip.FinishedAt,
+		&trip.LastPositionAt,
 	)
 
 	if errors.Is(err, pgx.ErrNoRows) {
